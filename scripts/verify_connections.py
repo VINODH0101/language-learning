@@ -23,9 +23,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-# Load environment variables from .env or frontend/.env if present
+# Ensure project root is on sys.path and load environment variables
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(_ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(_ROOT_DIR))
+
+
 def load_env_files():
-    root = Path(__file__).resolve().parent.parent
+    root = _ROOT_DIR
     for env_path in [root / ".env", root / "frontend" / ".env", root / "frontend" / ".env.local"]:
         if env_path.is_file():
             try:
@@ -127,13 +132,11 @@ def check_supabase():
 
 def check_gemini():
     print_header("Google Gemini AI API")
+    from engine.ai.config import resolve_provider_model
+
     gemini_key = os.environ.get("GEMINI_API_KEY")
-    configured_model = os.environ.get("GEMINI_MODEL", "gemini-1.5-flash")
-    normalized_configured = (
-        configured_model[len("models/"):]
-        if configured_model.startswith("models/")
-        else configured_model
-    )
+    normalized_configured = resolve_provider_model("gemini")
+    configured_model = normalized_configured
 
     if not gemini_key or not gemini_key.strip():
         print(f"  [{YELLOW}NOT CONFIGURED{RESET}] GEMINI_API_KEY is not set.")

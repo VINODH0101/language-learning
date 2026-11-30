@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
+from .config import DEFAULT_PROVIDER_DAILY_TOKEN_BUDGET, DEFAULT_PROVIDER_MODELS
 from .provider import CapabilityRecord
 
 CONTENT_TYPES = [
@@ -44,6 +45,7 @@ BUILTIN_CAPABILITIES: Dict[str, Dict[str, CapabilityRecord]] = {
             task_types=TASK_TYPES,
             priority=10,
             rate_limit_rpm=15,
+            daily_budget_tokens=DEFAULT_PROVIDER_DAILY_TOKEN_BUDGET,
         ),
         "gemini-1.5-pro": _record(
             provider_id="gemini",
@@ -56,6 +58,7 @@ BUILTIN_CAPABILITIES: Dict[str, Dict[str, CapabilityRecord]] = {
             task_types=TASK_TYPES,
             priority=5,
             rate_limit_rpm=5,
+            daily_budget_tokens=DEFAULT_PROVIDER_DAILY_TOKEN_BUDGET,
         ),
     },
     "groq": {
@@ -70,6 +73,7 @@ BUILTIN_CAPABILITIES: Dict[str, Dict[str, CapabilityRecord]] = {
             task_types=TASK_TYPES,
             priority=20,
             rate_limit_rpm=30,
+            daily_budget_tokens=DEFAULT_PROVIDER_DAILY_TOKEN_BUDGET,
         ),
     },
     "deepseek": {
@@ -84,6 +88,7 @@ BUILTIN_CAPABILITIES: Dict[str, Dict[str, CapabilityRecord]] = {
             task_types=TASK_TYPES,
             priority=30,
             rate_limit_rpm=0,
+            daily_budget_tokens=DEFAULT_PROVIDER_DAILY_TOKEN_BUDGET,
         ),
     },
 }
@@ -100,6 +105,19 @@ def get_capability(provider_id: str, model_id: str) -> CapabilityRecord:
         enabled=False,
         health_status="unknown",
     )
+
+
+def resolve_configured_capability(provider_id: str, model_id: str) -> CapabilityRecord:
+    """Return capability for ``model_id``, falling back to provider defaults for env overrides."""
+    models = BUILTIN_CAPABILITIES.get(provider_id, {})
+    if model_id in models:
+        return models[model_id]
+    default_model_id = DEFAULT_PROVIDER_MODELS.get(provider_id)
+    if default_model_id and default_model_id in models and model_id.strip():
+        return models[default_model_id].model_copy(
+            update={"model_id": model_id, "enabled": True}
+        )
+    return get_capability(provider_id, model_id)
 
 
 def enabled_models(provider_id: str) -> List[str]:

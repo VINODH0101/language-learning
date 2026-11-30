@@ -29,6 +29,8 @@ class ProviderHttpError(Exception):
 
 
 def classify_http_status(code: int) -> FailureCategory:
+    if code == 408:
+        return FailureCategory.TIMEOUT
     if code in (401, 403):
         return FailureCategory.AUTHENTICATION
     if code == 429:
@@ -64,11 +66,21 @@ def post_json(
         raise ProviderHttpError(
             category, f"HTTP {exc.code} from {url}"
         ) from exc
-    except (URLError, TimeoutError, OSError) as exc:
+    except TimeoutError as exc:
+        raise ProviderHttpError(
+            FailureCategory.TIMEOUT, f"Request timed out calling {url}: {exc}"
+        ) from exc
+    except (URLError, OSError) as exc:
         elapsed = time.monotonic() - start
+        reason = getattr(exc, "reason", None)
+        is_timeout = (
+            isinstance(reason, TimeoutError)
+            or "timed out" in str(exc).lower()
+            or elapsed >= timeout
+        )
         category = (
             FailureCategory.TIMEOUT
-            if elapsed >= timeout
+            if is_timeout
             else FailureCategory.PROVIDER_UNAVAILABLE
         )
         raise ProviderHttpError(category, f"Network error from {url}: {exc}") from exc
@@ -80,20 +92,12 @@ def post_json(
 
 def parse_json_text(text: Optional[str]) -> Any:
     """Parse JSON out of a model text response (tolerates fenced blocks)."""
-    if not text:
+    from engine.ai.normalization import extract_json_value
+
+    parsed, _, error = extract_json_value(text, allow_non_dict=True)
+    if error is not None:
         return None
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        stripped = stripped.strip("`")
-        first_brace = stripped.find("{")
-        if first_brace == -1:
-            first_brace = stripped.find("[")
-        if first_brace != -1:
-            stripped = stripped[first_brace:]
-    try:
-        return json.loads(stripped)
-    except json.JSONDecodeError:
-        return None
+    return parsed
 
 
 def _resolve_ref(
@@ -101,6 +105,11 @@ def _resolve_ref(
 ) -> Optional[Dict[str, Any]]:
     if ref == "common.json" and common_defs and isinstance(common_defs.get("meta"), dict):
         return common_defs["meta"]
+    if ref.startswith("common.json#/$defs/"):
+        key = ref[len("common.json#/$defs/"):]
+        if common_defs and key in common_defs and isinstance(common_defs[key], dict):
+            return common_defs[key]
+        return None
     if ref.startswith("#/$defs/"):
         key = ref[len("#/$defs/"):]
         if key in defs and isinstance(defs[key], dict):

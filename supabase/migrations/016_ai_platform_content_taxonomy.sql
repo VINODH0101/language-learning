@@ -20,6 +20,9 @@ ALTER TABLE public.content_items
     ADD COLUMN IF NOT EXISTS content_type VARCHAR(30);
 
 ALTER TABLE public.content_items
+    DROP CONSTRAINT IF EXISTS ck_content_items_content_type;
+
+ALTER TABLE public.content_items
     ADD CONSTRAINT ck_content_items_content_type
     CHECK (
         content_type IS NULL OR

@@ -18,8 +18,33 @@ This document catalogs all environment variables used by the backend learning en
 
 | Variable Name | Required | Default Value | Description | Sensitivity |
 | :--- | :--- | :--- | :--- | :--- |
-| `SUPABASE_URL` | Optional (falls back to memory) | `""` | Base URL of your Supabase project (e.g. `https://xyz.supabase.co`). | Low |
-| `SUPABASE_SERVICE_ROLE_KEY` | Optional | `""` | Privileged service role secret key. Bypasses Row-Level Security for automated daily batch jobs. | **CRITICAL** |
+| `SUPABASE_URL` | Optional for offline tests; Required for Supabase persistence | `""` | Base URL of your Supabase project (e.g. `https://xyz.supabase.co`). | Low |
+| `SUPABASE_SERVICE_ROLE_KEY` | Required for server DB writes & `user_roles` admin checks | `""` | Privileged service role secret key. Bypasses RLS for server scripts and authoritative `user_roles` lookups. | **CRITICAL** |
+| `SUPABASE_JWT_SECRET` | Required for local HS256 Supabase JWT verification | `""` | Legacy HMAC-SHA256 JWT secret from Supabase Project Settings → API. | **CRITICAL** |
+| `SUPABASE_JWT_ISSUER` | Optional (derived from `SUPABASE_URL`) | `<SUPABASE_URL>/auth/v1` | Expected Supabase Auth `iss` claim for admin JWT verification. | Low |
+| `SUPABASE_JWT_AUDIENCE` | Optional | `"authenticated"` | Expected JWT `aud` claim for authenticated users. | Low |
+| `ADMIN_API_TOKEN` | Optional (automation only) | `""` | Optional static bearer secret for headless automation; never expose to frontend clients. | **HIGH** |
+| `CONTENT_API_ALLOWED_ORIGINS` | Required for browser Admin UI across origins | `""` | Comma-separated explicit origin allowlist for `engine/api/http_server.py` (wildcards rejected). | Low |
+| `GEMINI_API_KEY` | Optional (falls back cleanly) | `""` | Google Gemini API key (`ai.google.dev`). | **HIGH** |
+| `GEMINI_MODEL` | Optional | `"gemini-1.5-flash"` | Target Gemini model ID (also strips optional `models/` prefix). | Low |
+| `GROQ_API_KEY` | Optional (falls back cleanly) | `""` | Groq Cloud API key for fast inference fallback. | **HIGH** |
+| `GROQ_MODEL` | Optional | `"llama-3.3-70b-versatile"` | Target Groq chat-completions model ID. | Low |
+| `DEEPSEEK_API_KEY` | Optional (falls back cleanly) | `""` | DeepSeek API key for tertiary LLM fallback. | **HIGH** |
+| `DEEPSEEK_MODEL` | Optional | `"deepseek-chat"` | Target DeepSeek model ID. | Low |
+| `GEMINI_DAILY_TOKEN_BUDGET` | Optional | `250000` | Daily UTC token budget for Gemini (`0` blocks all calls; `"unlimited"` requires `AI_ALLOW_UNLIMITED_BUDGET=true`). | Low |
+| `GROQ_DAILY_TOKEN_BUDGET` | Optional | `250000` | Daily UTC token budget for Groq (`0` blocks all calls). | Low |
+| `DEEPSEEK_DAILY_TOKEN_BUDGET` | Optional | `250000` | Daily UTC token budget for DeepSeek (`0` blocks all calls). | Low |
+| `AI_GLOBAL_DAILY_TOKEN_BUDGET` | Optional | `500000` | Combined daily UTC token ceiling across all AI providers. | Low |
+| `AI_MAX_REQUESTS_PER_DAY` | Optional | `500` | Default per-provider UTC daily request limit (overridable via `<PROVIDER>_MAX_REQUESTS_PER_DAY`). | Low |
+| `AI_MAX_TOKENS_PER_REQUEST` | Optional | `1024` | Max tokens reserved/requested per single generation call. | Low |
+| `AI_ALLOW_UNLIMITED_BUDGET` | Optional | `"false"` | Explicit opt-in required if any budget variable is set to `"unlimited"`. | Low |
+| `AI_ALLOW_FALLBACK_ON_BUDGET_EXHAUSTED` | Optional | `"false"` | Set `"true"` only to allow deterministic fallback when global quota is exhausted. | Low |
+| `AI_QUALITY_EVALUATOR_ENABLED` | Optional | `"false"` | Enables the separate optional Phase 4 subjective AI quality evaluator (never overrides hard failures). | Low |
+| `AI_EVALUATOR_PROVIDER` | Optional | `""` | Separate provider (`gemini`, `groq`, or `deepseek`) for optional AI evaluation; defaults to first configured provider. | Low |
+| `AI_EVALUATOR_MODEL` | Optional | `""` | Optional separate model identifier for AI quality evaluation. | Low |
+| `AI_EVALUATOR_TIMEOUT_SECONDS` | Optional | `8.0` | Timeout in seconds (`0.1`–`60.0`) for each AI evaluation call. | Low |
+| `AI_EVALUATOR_MAX_RETRIES` | Optional | `1` | Bounded retry count (`0`–`3`) for optional AI evaluation. | Low |
+| `AI_EVALUATOR_MAX_TOKENS` | Optional | `512` | Max output tokens (`64`–`2048`) for optional AI evaluation. | Low |
 | `RESEND_API_KEY` | Optional (if using Resend) | `""` | API key from Resend dashboard (`re_...`). | **HIGH** |
 | `EMAIL_PROVIDER` | No | `"resend"` | Selected email delivery adapter: `"resend"`, `"smtp"`, or `"mock"`. | Low |
 | `EMAIL_FROM_ADDRESS` | No | `"Polyglot C1 Daily <onboarding@resend.dev>"` | Verified sender email address header. | Low |
@@ -50,6 +75,18 @@ To configure local testing, copy the following into a `.env` file (do NOT commit
 # Supabase Configuration
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=eyJhbGciOi...
+SUPABASE_JWT_SECRET=your-supabase-jwt-secret
+
+# AI Providers & Centralized Model Overrides (Optional; deterministic fallback runs if keys omitted)
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-1.5-flash
+GROQ_API_KEY=
+GROQ_MODEL=llama-3.3-70b-versatile
+DEEPSEEK_API_KEY=
+DEEPSEEK_MODEL=deepseek-chat
+
+# HTTP API CORS Allowlist
+CONTENT_API_ALLOWED_ORIGINS=http://localhost:5173
 
 # Transactional Email (Resend)
 EMAIL_PROVIDER=resend

@@ -16,6 +16,7 @@ from .content_service import (
     InMemoryContentRepository,
 )
 from .supabase_repository import SupabaseContentRepository
+from .auth import AuthError, AuthenticatedUser, SupabaseAdminAuthorizer
 from .http_server import HttpApiRouter, build_default_router, create_http_server
 from .discovery_service import DiscoveryAccessService
 from .admin_service import (
@@ -39,6 +40,9 @@ __all__ = [
     "ContentRepository",
     "InMemoryContentRepository",
     "SupabaseContentRepository",
+    "AuthError",
+    "AuthenticatedUser",
+    "SupabaseAdminAuthorizer",
     "HttpApiRouter",
     "build_default_router",
     "create_http_server",

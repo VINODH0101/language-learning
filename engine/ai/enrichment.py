@@ -26,18 +26,45 @@ def _extract_text(content: Dict[str, Any], content_type: str) -> str:
         "narrative",
         "article_body",
         "explanation",
+        "definition",
+        "instructions",
+        "thesis",
         "introduction",
         "conclusion",
         "interpretation",
     ):
-        if isinstance(content.get(key), str):
-            parts.append(content[key])
-    if content_type in ("conversation",) and isinstance(content.get("dialogue"), list):
+        val = content.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+    if content_type == "conversation" and isinstance(content.get("dialogue"), list):
         for turn in content["dialogue"]:
             if isinstance(turn, dict) and turn.get("line"):
-                parts.append(turn["line"])
+                parts.append(str(turn["line"]))
     if content_type == "poetry" and isinstance(content.get("lines"), list):
-        parts.extend(str(line) for line in content["lines"])
+        parts.extend(str(line) for line in content["lines"] if str(line).strip())
+    if content_type == "vocabulary":
+        if isinstance(content.get("example_sentences"), list):
+            parts.extend(str(s) for s in content["example_sentences"] if str(s).strip())
+        if not parts and isinstance(content.get("lemma"), str) and content["lemma"].strip():
+            parts.append(content["lemma"].strip())
+    if content_type == "grammar" and isinstance(content.get("examples"), list):
+        for ex in content["examples"]:
+            if isinstance(ex, dict):
+                sent = ex.get("sentence") or ex.get("target") or ex.get("example") or ex.get("text")
+                if isinstance(sent, str) and sent.strip():
+                    parts.append(sent.strip())
+    if content_type == "academic_essay" and isinstance(content.get("arguments"), list):
+        for arg in content["arguments"]:
+            if isinstance(arg, dict):
+                text = arg.get("point") or arg.get("claim") or arg.get("argument") or arg.get("body")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text.strip())
+    if content_type == "practice" and isinstance(content.get("questions"), list):
+        for q in content["questions"]:
+            if isinstance(q, dict):
+                prompt = q.get("prompt") or q.get("question")
+                if isinstance(prompt, str) and prompt.strip():
+                    parts.append(prompt.strip())
     return "\n".join(parts)
 
 

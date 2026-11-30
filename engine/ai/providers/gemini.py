@@ -9,17 +9,22 @@ is always re-validated locally by the router/generator layer.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from typing import Any, Dict, Tuple
 
-from ..provider import CapabilityRecord, GenerationRequest, GenerationResult, ProviderUsage
+from ..config import DEFAULT_PROVIDER_MODELS
+from ..provider import (
+    CapabilityRecord,
+    FailureCategory,
+    GenerationRequest,
+    GenerationResult,
+)
 from .base import BaseHttpProvider
 
 
 class GeminiProvider(BaseHttpProvider):
     provider_id = "gemini"
     api_key_env = "GEMINI_API_KEY"
-    default_model = "gemini-1.5-flash"
+    default_model = DEFAULT_PROVIDER_MODELS["gemini"]
 
     def _build_request(
         self, request: GenerationRequest
@@ -49,26 +54,77 @@ class GeminiProvider(BaseHttpProvider):
     def _parse_response(
         self, response: Dict[str, Any], request: GenerationRequest
     ) -> GenerationResult:
-        candidates = response.get("candidates") or []
-        if not candidates:
+        if not isinstance(response, dict):
+            return self._failed_result(
+                FailureCategory.INVALID_RESPONSE,
+                "gemini returned non-object response envelope",
+            )
+
+        usage_meta = response.get("usageMetadata")
+        usage_dict = usage_meta if isinstance(usage_meta, dict) else {}
+        request_id = response.get("responseId")
+        usage = self._build_usage(
+            prompt_tokens=int(usage_dict.get("promptTokenCount", 0) or 0),
+            completion_tokens=int(usage_dict.get("candidatesTokenCount", 0) or 0),
+            request_id=request_id if isinstance(request_id, str) else None,
+        )
+
+        if "error" in response and response["error"]:
+            return self._failed_result(
+                FailureCategory.INVALID_RESPONSE,
+                f"gemini error payload: {response['error']}",
+                usage=usage,
+            )
+
+        candidates = response.get("candidates")
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            return self._failed_result(
+                FailureCategory.INVALID_RESPONSE,
+                "gemini response contained no valid candidates",
+                usage=usage,
+            )
+
+        content_obj = candidates[0].get("content")
+        if not isinstance(content_obj, dict):
+            return self._failed_result(
+                FailureCategory.INVALID_RESPONSE,
+                "gemini candidate missing content object",
+                usage=usage,
+            )
+
+        parts = content_obj.get("parts")
+        if not isinstance(parts, list) or not parts:
+            return self._failed_result(
+                FailureCategory.INVALID_RESPONSE,
+                "gemini candidate content contained no parts",
+                usage=usage,
+            )
+
+        # Support synthetic structured dicts as well as standard text parts.
+        if len(parts) == 1 and isinstance(parts[0], dict) and isinstance(parts[0].get("text"), dict):
+            structured_text = parts[0]["text"]
             return GenerationResult(
                 provider_id=self.provider_id,
                 model_id=self.model,
-                content=None,
-                failure="invalid_response",
+                content=structured_text,
+                structured=True,
+                raw=json.dumps(structured_text, ensure_ascii=False),
+                usage=usage,
             )
-        parts = candidates[0].get("content", {}).get("parts", [])
-        text = "".join(part.get("text", "") for part in parts)
 
-        usage_metadata = response.get("usageMetadata") or {}
-        usage = ProviderUsage(
-            provider_id=self.provider_id,
-            model_id=self.model,
-            prompt_version="default",
-            prompt_tokens=int(usage_metadata.get("promptTokenCount", 0) or 0),
-            completion_tokens=int(usage_metadata.get("candidatesTokenCount", 0) or 0),
-            created_at=datetime.now(timezone.utc).isoformat(),
-        )
+        text_chunks = [
+            part.get("text", "")
+            for part in parts
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        ]
+        text = "".join(text_chunks)
+        if not text.strip():
+            return self._failed_result(
+                FailureCategory.INVALID_RESPONSE,
+                "gemini response contained empty text content",
+                raw=text,
+                usage=usage,
+            )
 
         return GenerationResult(
             provider_id=self.provider_id,

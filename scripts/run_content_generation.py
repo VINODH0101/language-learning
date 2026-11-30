@@ -36,15 +36,12 @@ if str(_root_dir) not in sys.path:
 from engine.ai import (
     ContentGenerationEngine,
     ContentSchedule,
-    DeepSeekProvider,
     DefaultProviderRouter,
     GenerationScheduler,
-    GeminiProvider,
-    GroqProvider,
     InMemoryJobStore,
-    ProviderConfig,
     SupabaseJobStore,
     SupabaseRestClient,
+    build_default_provider_router,
 )
 from engine.ai.dedupe import DuplicateDetector
 from engine.ai.fallback import DeterministicContentFallback
@@ -53,17 +50,8 @@ from engine.ai.validation import ContentValidator
 from engine.api import AdminContentService, InMemoryContentRepository, SupabaseContentRepository
 
 
-def build_router() -> DefaultProviderRouter:
-    router = DefaultProviderRouter()
-    if os.getenv("GEMINI_API_KEY"):
-        router.register(GeminiProvider(), ProviderConfig(provider_id="gemini"), "gemini-1.5-flash")
-    if os.getenv("GROQ_API_KEY"):
-        router.register(
-            GroqProvider(), ProviderConfig(provider_id="groq"), "llama-3.3-70b-versatile"
-        )
-    if os.getenv("DEEPSEEK_API_KEY"):
-        router.register(DeepSeekProvider(), ProviderConfig(provider_id="deepseek"), "deepseek-chat")
-    return router
+def build_router(supabase_client: SupabaseRestClient | None = None) -> DefaultProviderRouter:
+    return build_default_provider_router(supabase_client=supabase_client)
 
 
 def load_schedules(store: object | None = None) -> list[ContentSchedule]:
@@ -80,7 +68,8 @@ def load_schedules(store: object | None = None) -> list[ContentSchedule]:
 
 
 def main() -> int:
-    router = build_router()
+    client = SupabaseRestClient.from_env()
+    router = build_default_provider_router(supabase_client=client)
     engine = ContentGenerationEngine(
         router=router,
         dedupe=DuplicateDetector(),
@@ -88,12 +77,12 @@ def main() -> int:
         fallback=DeterministicContentFallback(),
     )
 
-    client = SupabaseRestClient.from_env()
     if client is not None:
         store = SupabaseJobStore(client)
         content_repo = SupabaseContentRepository(client)
         persistence_mode = "supabase"
-        on_usage = store.record_provider_usage
+        use_on_usage = not getattr(router, "has_persistent_usage_store", False)
+        on_usage = store.record_provider_usage if use_on_usage else None
     else:
         store = InMemoryJobStore()
         content_repo = InMemoryContentRepository()

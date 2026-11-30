@@ -190,6 +190,41 @@ def _build_learning_activities(draft: ContentDraft, version_id: str) -> List[Dic
     ]
 
 
+def _validation_summary_flag(draft: ContentDraft) -> Optional[str]:
+    report = draft.validation
+    if not report.passed and report.errors:
+        return "; ".join(str(err) for err in report.errors[:3])[:500]
+    if report.warnings:
+        return "; ".join(str(warn) for warn in report.warnings[:3])[:500]
+    return None
+
+
+def _build_validation_report_row(
+    draft: ContentDraft,
+    *,
+    content_version_id: Optional[str] = None,
+    review_item_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    val = draft.validation
+    return {
+        "content_version_id": content_version_id,
+        "review_item_id": review_item_id,
+        "passed": bool(val.passed),
+        "score": val.score,
+        "validator_version": val.validator_version,
+        "content_type": val.content_type or draft.content_type,
+        "target_language": val.target_language or draft.target_language,
+        "explanation_language": val.explanation_language or draft.explanation_language,
+        "cefr_level": val.cefr_level or draft.cefr_level,
+        "errors": list(val.errors),
+        "warnings": list(val.warnings),
+        "info": list(val.info),
+        "issues": [issue.model_dump() for issue in val.issues],
+        "checks": {name: chk.model_dump() for name, chk in val.checks.items()},
+        "ai_evaluation": val.ai_evaluation.model_dump() if val.ai_evaluation else None,
+    }
+
+
 class SupabaseContentRepository(ContentRepository):
     """Persists drafts to review queue and reads/publishes unified content records."""
 
@@ -198,6 +233,11 @@ class SupabaseContentRepository(ContentRepository):
 
     def save_draft_for_review(self, draft: ContentDraft) -> str:
         """Persist a generated draft as an unpublished item + pending review row."""
+        if not draft.validation.passed:
+            raise ValueError(
+                "Cannot submit draft with hard validation failures to the review queue."
+            )
+
         existing = self.client.select(
             "content_review_items",
             {"select": "id", "idempotency_key": f"eq.{draft.idempotency_key}", "limit": "1"},
@@ -208,6 +248,7 @@ class SupabaseContentRepository(ContentRepository):
         item_id = str(uuid.uuid4())
         version_id = str(uuid.uuid4())
         review_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
         meta = draft.content.get("meta") or {}
         read_minutes = max(1, int(meta.get("estimated_read_minutes") or 1))
         genre = _CONTENT_TYPE_TO_GENRE.get(draft.content_type, "short_story")
@@ -257,6 +298,7 @@ class SupabaseContentRepository(ContentRepository):
             {"current_version_id": version_id},
         )
 
+        validation_dump = draft.validation.model_dump()
         self.client.insert(
             "content_review_items",
             {
@@ -268,12 +310,33 @@ class SupabaseContentRepository(ContentRepository):
                 "cefr_level": draft.cefr_level,
                 "source": draft.provider,
                 "status": "pending",
+                "reason_flagged": _validation_summary_flag(draft),
                 "content_item_id": item_id,
                 "content_version_id": version_id,
                 "idempotency_key": draft.idempotency_key,
                 "draft_payload": draft.model_dump(),
+                "validation_passed": bool(draft.validation.passed),
+                "validation_score": draft.validation.score,
+                "validation_report": validation_dump,
+                "validator_version": draft.validation.validator_version,
+                "last_validated_at": now,
             },
         )
+
+        report_rows = self.client.insert(
+            "content_validation_reports",
+            _build_validation_report_row(
+                draft,
+                content_version_id=version_id,
+                review_item_id=review_id,
+            ),
+        )
+        if report_rows and report_rows[0].get("id"):
+            self.client.update(
+                "content_review_items",
+                {"id": f"eq.{review_id}"},
+                {"validation_report_id": str(report_rows[0]["id"])},
+            )
         return review_id
 
     def published_items(self) -> List[ContentRecord]:
@@ -382,6 +445,88 @@ class SupabaseContentRepository(ContentRepository):
             {"current_version_id": version_id},
         )
 
+    def get_review_item(self, review_id: str) -> Optional[Dict[str, Any]]:
+        rows = self.client.select(
+            "content_review_items",
+            {"id": f"eq.{review_id}", "limit": "1"},
+        )
+        return rows[0] if rows else None
+
+    def update_review_draft(
+        self, review_id: str, draft: ContentDraft
+    ) -> Optional[Dict[str, Any]]:
+        rows = self.client.select(
+            "content_review_items",
+            {"id": f"eq.{review_id}", "limit": "1"},
+        )
+        if not rows:
+            return None
+        review = rows[0]
+        now = datetime.now(timezone.utc).isoformat()
+        item_id = review.get("content_item_id")
+        version_id = review.get("content_version_id")
+
+        if item_id:
+            self.client.update(
+                "content_items",
+                {"id": f"eq.{item_id}"},
+                {
+                    "title": draft.title[:255],
+                    "summary": draft.summary,
+                    "primary_cefr": draft.cefr_level,
+                    "explanation_language": draft.explanation_language,
+                    "status": "review_required",
+                    "updated_at": now,
+                },
+            )
+        if version_id:
+            structured_payload, word_count, sentence_count = _build_reader_structured_payload(draft)
+            self.client.update(
+                "content_versions",
+                {"id": f"eq.{version_id}"},
+                {
+                    "cefr_level": draft.cefr_level,
+                    "structured_payload": structured_payload,
+                    "word_count": word_count,
+                    "sentence_count": sentence_count,
+                    "is_published": False,
+                    "change_summary": "Edited & re-validated in review",
+                },
+            )
+
+        report_rows = self.client.insert(
+            "content_validation_reports",
+            _build_validation_report_row(
+                draft,
+                content_version_id=str(version_id) if version_id else None,
+                review_item_id=review_id,
+            ),
+        )
+        report_id = str(report_rows[0]["id"]) if report_rows and report_rows[0].get("id") else None
+
+        patch_payload: Dict[str, Any] = {
+            "title_or_term": draft.title[:255],
+            "cefr_level": draft.cefr_level,
+            "explanation_language": draft.explanation_language,
+            "draft_payload": draft.model_dump(),
+            "validation_passed": bool(draft.validation.passed),
+            "validation_score": draft.validation.score,
+            "validation_report": draft.validation.model_dump(),
+            "validator_version": draft.validation.validator_version,
+            "reason_flagged": _validation_summary_flag(draft),
+            "last_validated_at": now,
+            "updated_at": now,
+        }
+        if report_id:
+            patch_payload["validation_report_id"] = report_id
+
+        updated = self.client.update(
+            "content_review_items",
+            {"id": f"eq.{review_id}"},
+            patch_payload,
+        )
+        return updated[0] if updated else review
+
     def approve_review(self, review_id: str) -> Optional[ContentRecord]:
         rows = self.client.select(
             "content_review_items",
@@ -390,6 +535,17 @@ class SupabaseContentRepository(ContentRepository):
         if not rows:
             return None
         review = rows[0]
+        if review.get("language") == "hi":
+            raise ValueError("System Invariant: Hindi (hi) is strictly excluded.")
+        val_report = review.get("validation_report") or (
+            review.get("draft_payload") or {}
+        ).get("validation")
+        if review.get("validation_passed") is False or (
+            isinstance(val_report, dict) and val_report.get("passed") is False
+        ):
+            raise ValueError(
+                "Cannot approve review item with failing validation report. Fix and re-validate first."
+            )
         item_id = review.get("content_item_id")
         version_id = review.get("content_version_id")
         now = datetime.now(timezone.utc).isoformat()

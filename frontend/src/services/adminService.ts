@@ -25,6 +25,7 @@ import {
   AdminOverviewMetrics,
   AdminAuditLog,
   UserProfile,
+  ValidationReport,
 } from '../types';
 
 const STORAGE_KEY_REVIEW = 'lexilume_admin_review_queue_v1';
@@ -115,6 +116,54 @@ export class AdminService {
   // 2. Content Moderation & Review Queue
   // ==========================================
 
+  private mapSupabaseReviewRow(d: Record<string, any>): PendingContentItem {
+    const draftPayload =
+      d.draft_payload && typeof d.draft_payload === 'object'
+        ? (d.draft_payload as Record<string, unknown>)
+        : null;
+    const rawReport =
+      (d.validation_report && typeof d.validation_report === 'object'
+        ? d.validation_report
+        : draftPayload && typeof draftPayload.validation === 'object'
+        ? draftPayload.validation
+        : null) as ValidationReport | null;
+
+    const validationPassed =
+      typeof d.validation_passed === 'boolean'
+        ? d.validation_passed
+        : rawReport && typeof rawReport.passed === 'boolean'
+        ? rawReport.passed
+        : true;
+
+    const validationScore =
+      typeof d.validation_score === 'number'
+        ? d.validation_score
+        : rawReport && typeof rawReport.score === 'number'
+        ? rawReport.score
+        : null;
+
+    return {
+      id: d.id,
+      type: d.content_type,
+      titleOrTerm: d.title_or_term,
+      language: d.language,
+      explanationLanguage: d.explanation_language || undefined,
+      cefrLevel: d.cefr_level,
+      source: d.source,
+      status: d.status,
+      reasonFlagged: d.reason_flagged || undefined,
+      reviewedBy: d.reviewed_by || undefined,
+      reviewedAt: d.reviewed_at || undefined,
+      createdAt: d.created_at || undefined,
+      validationPassed,
+      validationScore,
+      validatorVersion: d.validator_version || rawReport?.validator_version || null,
+      lastValidatedAt: d.last_validated_at || null,
+      validationReport: rawReport,
+      draftPayload,
+    };
+  }
+
   public async getContentReviewQueue(): Promise<PendingContentItem[]> {
     if (isSupabaseConfigured) {
       try {
@@ -124,19 +173,7 @@ export class AdminService {
           .order('created_at', { ascending: false });
 
         if (!error && data && data.length > 0) {
-          return data.map(d => ({
-            id: d.id,
-            type: d.content_type,
-            titleOrTerm: d.title_or_term,
-            language: d.language,
-            cefrLevel: d.cefr_level,
-            source: d.source,
-            status: d.status,
-            reasonFlagged: d.reason_flagged,
-            reviewedBy: d.reviewed_by,
-            reviewedAt: d.reviewed_at,
-            createdAt: d.created_at,
-          }));
+          return data.map(d => this.mapSupabaseReviewRow(d));
         }
       } catch (err) {
         console.warn('Could not fetch review queue from Supabase, using local fallback', err);
@@ -153,26 +190,33 @@ export class AdminService {
     const nowIso = new Date().toISOString();
 
     const items = this.getLocalReviewItems();
-    const updated = items.map(item =>
-      item.id === id
-        ? {
-            ...item,
-            status: 'approved' as const,
-            reviewedBy: adminEmail,
-            reviewedAt: nowIso,
-          }
-        : item
-    );
-    this.saveLocalReviewItems(updated);
+    const targetLocal = items.find(item => item.id === id);
+    if (
+      targetLocal &&
+      (targetLocal.validationPassed === false || targetLocal.validationReport?.passed === false)
+    ) {
+      throw new Error('Cannot approve content with failing validation checks. Edit and re-validate first.');
+    }
 
     if (isSupabaseConfigured) {
-      try {
-        const { data: reviewRow } = await supabase
-          .from('content_review_items')
-          .select('content_item_id, content_version_id')
-          .eq('id', id)
-          .maybeSingle();
+      const { data: reviewRow } = await supabase
+        .from('content_review_items')
+        .select('content_item_id, content_version_id, validation_passed, validation_report, draft_payload')
+        .eq('id', id)
+        .maybeSingle();
 
+      const persistedReport =
+        (reviewRow?.validation_report as ValidationReport | undefined) ||
+        ((reviewRow?.draft_payload as Record<string, any> | undefined)?.validation as
+          | ValidationReport
+          | undefined);
+      if (reviewRow?.validation_passed === false || persistedReport?.passed === false) {
+        throw new Error(
+          'Cannot approve content with failing validation checks. Edit and re-validate first.'
+        );
+      }
+
+      try {
         await supabase
           .from('content_review_items')
           .update({
@@ -200,6 +244,18 @@ export class AdminService {
       }
     }
 
+    const updated = items.map(item =>
+      item.id === id
+        ? {
+            ...item,
+            status: 'approved' as const,
+            reviewedBy: adminEmail,
+            reviewedAt: nowIso,
+          }
+        : item
+    );
+    this.saveLocalReviewItems(updated);
+
     await this.logAdminAction('approve_content', undefined, {
       itemId: id,
       notes: notes || String(i18n.t('admin:svc_approve_note', 'Pedagogical item approved for distribution.')),
@@ -208,6 +264,220 @@ export class AdminService {
 
     this.notify();
     return true;
+  }
+
+  public async revalidateReviewItem(
+    id: string,
+    updates?: {
+      content?: Record<string, unknown>;
+      title?: string;
+      summary?: string;
+    }
+  ): Promise<PendingContentItem | null> {
+    if (authService.getState().role !== 'admin') {
+      throw new Error('Access denied: Admin privileges required.');
+    }
+
+    const apiBase = this.getContentApiBase();
+    if (apiBase) {
+      const response = await this.fetchAdminApi(`/admin/reviews/${encodeURIComponent(id)}/revalidate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(updates?.content ? { content: updates.content } : {}),
+          ...(updates?.title !== undefined ? { title: updates.title } : {}),
+          ...(updates?.summary !== undefined ? { summary: updates.summary } : {}),
+        }),
+      });
+      if (response.status === 401) {
+        await authService.signOut();
+        throw new Error('Your administrator session has expired (HTTP 401). Please sign in again.');
+      }
+      if (response.status === 403) {
+        throw new Error('Access denied (HTTP 403): Server-side administrator privileges are required.');
+      }
+      if (response.status === 404) {
+        return null;
+      }
+      if (!response.ok) {
+        const errPayload = await response.json().catch(() => ({}));
+        throw new Error(
+          String((errPayload as Record<string, unknown>).error || `Re-validation failed (HTTP ${response.status})`)
+        );
+      }
+
+      const row = (await response.json()) as Record<string, any>;
+      const draft = (row.draft || {}) as Record<string, any>;
+      const report = (draft.validation || null) as ValidationReport | null;
+      const mapped: PendingContentItem = {
+        id: String(row.id || id),
+        type: (draft.content_type || 'vocabulary') as PendingContentItem['type'],
+        titleOrTerm: String(draft.title || updates?.title || ''),
+        language: String(draft.target_language || 'pt'),
+        explanationLanguage: String(draft.explanation_language || 'en'),
+        cefrLevel: String(draft.cefr_level || 'B1'),
+        source: String(draft.provider || 'ai_engine'),
+        status: (row.status || 'pending') as PendingContentItem['status'],
+        reasonFlagged: row.reason_flagged || undefined,
+        createdAt: row.created_at || undefined,
+        reviewedAt: row.reviewed_at || undefined,
+        validationPassed: report ? Boolean(report.passed) : true,
+        validationScore: report?.score ?? null,
+        validatorVersion: report?.validator_version ?? null,
+        lastValidatedAt: new Date().toISOString(),
+        validationReport: report,
+        draftPayload: draft,
+      };
+
+      const localItems = this.getLocalReviewItems();
+      if (localItems.some(item => item.id === id)) {
+        this.saveLocalReviewItems(localItems.map(item => (item.id === id ? mapped : item)));
+      }
+      await this.logAdminAction('revalidate_content', undefined, {
+        itemId: id,
+        passed: mapped.validationPassed,
+        score: mapped.validationScore,
+      });
+      this.notify();
+      return mapped;
+    }
+
+    // Offline deterministic re-validation fallback when Content HTTP API is unconfigured.
+    const items = this.getLocalReviewItems();
+    const existing = items.find(item => item.id === id);
+    if (!existing) {
+      return null;
+    }
+
+    const nextTitle = (updates?.title ?? existing.titleOrTerm).trim();
+    const nextContent = updates?.content ?? (existing.draftPayload?.content as Record<string, unknown> | undefined);
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    const issues: ValidationReport['issues'] = [];
+
+    if (nextTitle.length < 2) {
+      const msg = 'meta.title must contain at least 2 characters.';
+      errors.push(msg);
+      issues.push({
+        location: 'meta.title',
+        field: 'meta.title',
+        severity: 'error',
+        rule: 'structural.title_too_short',
+        message: msg,
+        suggestion: 'Provide a descriptive title of at least 2 characters.',
+        layer: 'structural',
+      });
+    }
+
+    const serialized = JSON.stringify(nextContent || nextTitle);
+    if (/[\u0900-\u097F]/.test(serialized) || existing.language === 'hi') {
+      const msg = 'Hindi language or Devanagari script is strictly forbidden.';
+      errors.push(msg);
+      issues.push({
+        location: 'language',
+        field: 'language',
+        severity: 'error',
+        rule: 'language.forbidden_hindi',
+        message: msg,
+        suggestion: 'Use only English (en), Portuguese (pt), or Spanish (es).',
+        layer: 'language',
+      });
+    }
+
+    if (nextContent && Object.keys(nextContent).length === 0) {
+      const msg = 'Draft content payload cannot be empty.';
+      errors.push(msg);
+      issues.push({
+        location: 'content',
+        field: 'content',
+        severity: 'error',
+        rule: 'structural.empty_content',
+        message: msg,
+        suggestion: 'Provide valid structured fields matching the content type schema.',
+        layer: 'structural',
+      });
+    }
+
+    const passed = errors.length === 0;
+    const score = passed ? Math.max(60, 100 - warnings.length * 8) : Math.max(0, 45 - errors.length * 15);
+    const report: ValidationReport = {
+      passed,
+      score,
+      errors,
+      warnings,
+      info: [],
+      issues,
+      checks: {
+        structural: {
+          name: 'structural',
+          passed,
+          error_count: errors.length,
+          warning_count: warnings.length,
+          info_count: 0,
+          summary: passed
+            ? 'Offline structural re-validation passed.'
+            : `Offline re-validation found ${errors.length} error(s).`,
+        },
+      },
+      validator_version: '2.0.0-offline',
+      content_type: existing.type,
+      target_language: existing.language,
+      explanation_language: existing.explanationLanguage || 'en',
+      cefr_level: existing.cefrLevel,
+    };
+
+    const nextDraft = existing.draftPayload
+      ? {
+          ...existing.draftPayload,
+          title: nextTitle,
+          ...(updates?.summary !== undefined ? { summary: updates.summary } : {}),
+          ...(nextContent ? { content: nextContent } : {}),
+          validation: report,
+        }
+      : null;
+
+    const nowIso = new Date().toISOString();
+    const updatedItem: PendingContentItem = {
+      ...existing,
+      titleOrTerm: nextTitle || existing.titleOrTerm,
+      validationPassed: passed,
+      validationScore: score,
+      validatorVersion: report.validator_version || null,
+      lastValidatedAt: nowIso,
+      validationReport: report,
+      draftPayload: nextDraft,
+      reasonFlagged: !passed ? errors[0] : warnings[0] || undefined,
+    };
+
+    this.saveLocalReviewItems(items.map(it => (it.id === id ? updatedItem : it)));
+    if (isSupabaseConfigured) {
+      try {
+        await supabase
+          .from('content_review_items')
+          .update({
+            title_or_term: updatedItem.titleOrTerm,
+            draft_payload: nextDraft,
+            validation_passed: passed,
+            validation_score: score,
+            validation_report: report,
+            validator_version: report.validator_version,
+            reason_flagged: updatedItem.reasonFlagged || null,
+            last_validated_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', id);
+      } catch (err) {
+        console.warn('Failed to persist re-validated review item to Supabase', err);
+      }
+    }
+
+    await this.logAdminAction('revalidate_content', undefined, {
+      itemId: id,
+      passed,
+      score,
+    });
+    this.notify();
+    return updatedItem;
   }
 
   public async rejectContentItem(id: string, reason?: string): Promise<boolean> {
@@ -519,6 +789,77 @@ export class AdminService {
     return ProviderHealthTracker.getInstance().getAllStatuses();
   }
 
+  private getContentApiBase(): string {
+    const raw =
+      typeof import.meta !== 'undefined' && import.meta.env?.VITE_CONTENT_API_BASE
+        ? String(import.meta.env.VITE_CONTENT_API_BASE)
+        : '';
+    return raw.replace(/\/+$/, '');
+  }
+
+  private async getSupabaseAccessToken(forceRefresh = false): Promise<string | null> {
+    if (!isSupabaseConfigured) {
+      return null;
+    }
+    try {
+      if (forceRefresh) {
+        const { data, error } = await supabase.auth.refreshSession();
+        if (error) return null;
+        return data.session?.access_token ?? null;
+      }
+
+      const { data: { session }, error } = await supabase.auth.getSession();
+      if (error || !session) {
+        return null;
+      }
+
+      const expiresAtMs = (session.expires_at ?? 0) * 1000;
+      if (expiresAtMs > 0 && expiresAtMs <= Date.now() + 30_000) {
+        const { data: refreshed, error: refreshError } = await supabase.auth.refreshSession();
+        if (refreshError) return null;
+        return refreshed.session?.access_token ?? null;
+      }
+
+      return session.access_token ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async fetchAdminApi(path: string, init: RequestInit = {}): Promise<Response> {
+    const apiBase = this.getContentApiBase();
+    if (!apiBase) {
+      throw new Error('Backend Content API is not configured.');
+    }
+
+    const token = await this.getSupabaseAccessToken(false);
+    if (!token) {
+      throw new Error('Your administrator session has expired. Please sign in again.');
+    }
+
+    const buildHeaders = (accessToken: string): Record<string, string> => ({
+      ...(init.headers as Record<string, string> | undefined),
+      Authorization: `Bearer ${accessToken}`,
+    });
+
+    let response = await fetch(`${apiBase}${path}`, {
+      ...init,
+      headers: buildHeaders(token),
+    });
+
+    if (response.status === 401) {
+      const refreshedToken = await this.getSupabaseAccessToken(true);
+      if (refreshedToken && refreshedToken !== token) {
+        response = await fetch(`${apiBase}${path}`, {
+          ...init,
+          headers: buildHeaders(refreshedToken),
+        });
+      }
+    }
+
+    return response;
+  }
+
   public async triggerAiGenerationRun(schedules?: Array<Record<string, unknown>>): Promise<{
     success: boolean;
     mode: 'http' | 'offline';
@@ -529,11 +870,7 @@ export class AdminService {
       throw new Error('Access denied: Admin privileges required.');
     }
 
-    const apiBase =
-      typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_CONTENT_API_BASE
-        ? String((import.meta as any).env.VITE_CONTENT_API_BASE).replace(/\/+$/, '')
-        : '';
-
+    const apiBase = this.getContentApiBase();
     if (!apiBase) {
       return {
         success: false,
@@ -547,15 +884,21 @@ export class AdminService {
       };
     }
 
-    const response = await fetch(`${apiBase}/admin/generation/run`, {
+    const response = await this.fetchAdminApi('/admin/generation/run', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'X-Admin-Role': 'admin',
       },
       body: JSON.stringify(schedules ? { schedules } : {}),
     });
 
+    if (response.status === 401) {
+      await authService.signOut();
+      throw new Error('Your administrator session has expired (HTTP 401). Please sign in again.');
+    }
+    if (response.status === 403) {
+      throw new Error('Access denied (HTTP 403): Server-side administrator privileges are required.');
+    }
     if (!response.ok) {
       throw new Error(`AI generation trigger failed (HTTP ${response.status})`);
     }
@@ -580,15 +923,13 @@ export class AdminService {
     if (authService.getState().role !== 'admin') {
       return null;
     }
-    const apiBase =
-      typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_CONTENT_API_BASE
-        ? String((import.meta as any).env.VITE_CONTENT_API_BASE).replace(/\/+$/, '')
-        : '';
-    if (!apiBase) return null;
+    if (!this.getContentApiBase()) return null;
     try {
-      const response = await fetch(`${apiBase}/admin/overview`, {
-        headers: { 'X-Admin-Role': 'admin' },
-      });
+      const response = await this.fetchAdminApi('/admin/overview');
+      if (response.status === 401) {
+        await authService.signOut();
+        return null;
+      }
       if (!response.ok) return null;
       return (await response.json()) as Record<string, unknown>;
     } catch {

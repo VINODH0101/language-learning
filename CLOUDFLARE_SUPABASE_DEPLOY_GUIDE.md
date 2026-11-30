@@ -2,7 +2,7 @@
 
 > **Scope:** Fresh deployment starting from an **empty** Supabase project (zero tables, zero seeded rows) and Cloudflare Pages hosting, with zero-paid AI defaults and optional server-side LLM / email automation.
 
-Because Lexilume intentionally ships **without static learning content fixtures**, an empty Supabase database starts cleanly with zero pre-loaded vocabulary, stories, or daily lessons. Following the steps below creates the full schema (`001`–`017`), configures security headers and API keys, boots your first admin account, and populates live AI/Open-API content safely.
+Because Lexilume intentionally ships **without static learning content fixtures**, an empty Supabase database starts cleanly with zero pre-loaded vocabulary, stories, or daily lessons. Following the steps below creates the full schema (`001`–`018`), configures security headers and API keys, boots your first admin account, and populates live AI/Open-API content safely.
 
 ---
 
@@ -29,7 +29,7 @@ Because Lexilume intentionally ships **without static learning content fixtures*
    - `service_role` `secret` key (**server-side only** — never add to Cloudflare Pages or `frontend/.env`)
 
 ### 1.2 Execute Schema & Migrations in Exact Order (Empty Database)
-Open **Supabase Dashboard → SQL Editor → New query** and run these **6 SQL files in exact order**:
+Open **Supabase Dashboard → SQL Editor → New query** and run these **7 SQL files in exact order**:
 
 1. **`supabase/canonical/001_canonical_baseline.sql`**
    Creates core tables (equivalent to migrations `001`–`012`): `licenses_and_sources`, `curriculum_nodes`, `vocabulary_items`, `grammar_rules`, `exercise_templates`, `curated_materials`, `user_profiles`, `user_roles`, `admin_audit_logs`, `user_courses`, `user_learning_tracks`, `srs_items`, `saved_translations`, `cultural_bookmarks`, `exercise_attempts`, `daily_lessons`, `lesson_assignments`, `email_deliveries`, `retention_cleanup_logs`, `daily_published_content`, RLS policies, quota functions, `public.is_admin()`, and the `auth.users` signup trigger `public.handle_new_user()`.
@@ -43,8 +43,10 @@ Open **Supabase Dashboard → SQL Editor → New query** and run these **6 SQL f
    Adds the `content_type` column and index on `public.content_items`.
 6. **`supabase/migrations/017_ai_platform_persistence.sql`**
    Extends `content_review_items` for unified AI drafts and creates `content_generation_schedules`, `content_generation_runs`, `content_generation_jobs`, `content_generation_attempts`, `content_prompt_templates`, `content_validation_reports`, `ai_provider_usage`, `discovery_sources`, `discovery_fetch_runs`, `discovery_items`, and `discovery_enrichments` (uses `public.update_updated_at_column()` from `015`).
+7. **`supabase/migrations/018_ai_usage_and_quota_enforcement.sql`**
+   Extends `ai_provider_usage` with UTC `usage_date` and deduplication indexes (`usage_event_key`, `(provider_id, request_id)`), creates `ai_provider_daily_usage` and `ai_quota_reservations` with strict RLS, and installs atomic transactional PostgreSQL RPCs (`reserve_ai_quota`, `reconcile_ai_quota`, `release_ai_quota_reservation`, `get_ai_usage_summary`). *(Reversible via `supabase/migrations/rollback/018_rollback.sql`.)*
 
-*(Alternative if you prefer pure migration replay from zero: run every file in `supabase/migrations/001_*.sql` through `017_*.sql` sequentially without `001_canonical_baseline.sql`.)*
+*(Alternative if you prefer pure migration replay from zero: run every file in `supabase/migrations/001_*.sql` through `018_*.sql` sequentially without `001_canonical_baseline.sql`.)*
 
 ### 1.3 Verify Database Tables
 Run this quick query in the Supabase SQL Editor to verify all tables exist:
@@ -54,7 +56,7 @@ FROM pg_tables
 WHERE schemaname = 'public'
 ORDER BY tablename;
 ```
-Confirm key tables appear: `user_profiles`, `user_roles`, `user_courses`, `user_learning_tracks`, `srs_items`, `daily_lessons`, `daily_published_content`, `learning_activity_events`, `content_review_items`, `content_items`, `content_versions`, `user_saved_words`, `user_mistakes`, `content_generation_jobs`, and `discovery_items`.
+Confirm key tables appear: `user_profiles`, `user_roles`, `user_courses`, `user_learning_tracks`, `srs_items`, `daily_lessons`, `daily_published_content`, `learning_activity_events`, `content_review_items`, `content_items`, `content_versions`, `user_saved_words`, `user_mistakes`, `content_generation_jobs`, `ai_provider_usage`, `ai_provider_daily_usage`, `ai_quota_reservations`, and `discovery_items`.
 
 ---
 
@@ -93,16 +95,20 @@ Add these in **GitHub → Repository → Settings → Secrets and variables → 
 | :--- | :--- | :--- | :--- |
 | `SUPABASE_URL` | Yes | `scripts/*.py`, `http_server.py` | Server-side Supabase REST persistence |
 | `SUPABASE_SERVICE_ROLE_KEY` | Yes | `scripts/*.py`, `http_server.py` | Bypasses RLS for admin bootstrap, draft queuing & batch runs |
-| `GEMINI_API_KEY` | Optional | `run_content_generation.py`, `run_daily_batch.py`, `verify_connections.py` | Google Gemini AI generation; falls back cleanly to deterministic generator if omitted |
-| `GEMINI_MODEL` | Optional | `run_daily_batch.py`, `verify_connections.py` | Default: `gemini-1.5-flash` |
-| `GROQ_API_KEY` | Optional | `run_content_generation.py` | Groq provider (`llama-3.3-70b-versatile`) in `DefaultProviderRouter` |
-| `DEEPSEEK_API_KEY` | Optional | `run_content_generation.py` | DeepSeek provider (`deepseek-chat`) in `DefaultProviderRouter` |
+| `GEMINI_API_KEY` | Optional | `run_content_generation.py`, `run_daily_batch.py`, `verify_connections.py`, `http_server.py` | Google Gemini AI generation; falls back cleanly to deterministic generator if omitted |
+| `GEMINI_MODEL` | Optional | `engine/ai/config.py`, `run_content_generation.py`, `http_server.py`, `run_daily_batch.py`, `verify_connections.py` | Override Gemini model (Default: `gemini-1.5-flash`) |
+| `GROQ_API_KEY` | Optional | `run_content_generation.py`, `http_server.py` | Groq provider in `DefaultProviderRouter` |
+| `GROQ_MODEL` | Optional | `engine/ai/config.py`, `run_content_generation.py`, `http_server.py` | Override Groq model (Default: `llama-3.3-70b-versatile`) |
+| `DEEPSEEK_API_KEY` | Optional | `run_content_generation.py`, `http_server.py` | DeepSeek provider in `DefaultProviderRouter` |
+| `DEEPSEEK_MODEL` | Optional | `engine/ai/config.py`, `run_content_generation.py`, `http_server.py` | Override DeepSeek model (Default: `deepseek-chat`) |
+| `GEMINI_DAILY_TOKEN_BUDGET` / `GROQ_DAILY_TOKEN_BUDGET` / `DEEPSEEK_DAILY_TOKEN_BUDGET` / `AI_GLOBAL_DAILY_TOKEN_BUDGET` / `AI_MAX_REQUESTS_PER_DAY` / `AI_MAX_TOKENS_PER_REQUEST` | Optional (finite defaults active) | `DefaultProviderRouter`, `SupabaseProviderUsageStore` | Persistent UTC daily quota limits (`250000` per provider, `500000` global, `500` req/day, `1024` tokens/req; `"0"` blocks calls; never unlimited without `AI_ALLOW_UNLIMITED_BUDGET=true`). Requires migration `018_ai_usage_and_quota_enforcement.sql` on Supabase. |
+| `SUPABASE_JWT_SECRET` / `SUPABASE_JWT_ISSUER` / `CONTENT_API_ALLOWED_ORIGINS` | Required for remote HTTP Admin API | `engine/api/http_server.py` | Cryptographic JWT verification (`HS256` or GoTrue ES256 lookup with `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`) and explicit CORS origin allowlist (e.g. `https://<your-site>.pages.dev`); never use `*` |
 | `LIBRETRANSLATE_URL` / `LIBRETRANSLATE_API_KEY` | Optional | Translation provider | Optional self-hosted or hosted LibreTranslate endpoint |
 | `EMAIL_PROVIDER` | Optional | `run_daily_batch.py` | `smtp`, `resend`, or `mock` (workflow defaults to `smtp`) |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` | If `smtp` | `run_daily_batch.py` | e.g., `smtp.gmail.com`, `587`, Gmail address, 16-char App Password |
 | `RESEND_API_KEY` | If `resend` | `run_daily_batch.py` | Resend API key (`re_...`) |
 | `EMAIL_FROM_ADDRESS` / `RECIPIENT_EMAIL` | Optional | `run_daily_batch.py` | Sender header and fallback recipient address |
-| `ADMIN_API_TOKEN` / `CONTENT_API_CORS_ORIGIN` | Optional | `engine/api/http_server.py` | Bearer token for `POST /admin/*` endpoints & CORS origin (set to your `https://<project>.pages.dev` origin in production) |
+| `ADMIN_API_TOKEN` | Optional | `engine/api/http_server.py` | Optional headless automation bearer token (Admin UI authenticates via Supabase `Authorization: Bearer <access_token>` checked against `public.user_roles`) |
 | `GEN_SCHEDULES_JSON` | Optional | `run_content_generation.py` | Path to custom JSON schedule list |
 
 ### 3.3 No-Key Open APIs (Zero Credentials Needed)
@@ -185,7 +191,8 @@ Only needed if you want your Cloudflare Pages UI to call `POST /admin/generation
    ```bash
    python -m engine.api.http_server --host 0.0.0.0 --port 8080
    ```
-2. Set `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `ADMIN_API_TOKEN`, `CONTENT_API_CORS_ORIGIN=https://<your-site>.pages.dev`, and any LLM keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`) on that host.
+2. Set `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`, `CONTENT_API_ALLOWED_ORIGINS=https://<your-site>.pages.dev`, optional model overrides (`GEMINI_MODEL`, `GROQ_MODEL`, `DEEPSEEK_MODEL`), and any LLM keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`) on that host.
+   *(Only use `GEMINI_MODEL`, `GROQ_MODEL`, `DEEPSEEK_MODEL` to override defaults `gemini-1.5-flash`, `llama-3.3-70b-versatile`, `deepseek-chat`.)*
 3. Set `VITE_CONTENT_API_BASE=https://<your-api-host>` in Cloudflare Pages and add `https://<your-api-host>` to `connect-src` inside `frontend/public/_headers`, then rebuild and redeploy Cloudflare Pages.
 
 ---

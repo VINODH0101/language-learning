@@ -124,14 +124,57 @@ def test_full_ai_platform_e2e_lifecycle():
     assert len(detail["activities"]) >= 1
 
 
-def test_default_router_has_schedules_and_empty_body_run_generates():
+def _sign_test_admin_jwt(secret: str, issuer: str) -> str:
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    def _b64(obj: dict) -> str:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    header = _b64({"alg": "HS256", "typ": "JWT"})
+    payload = _b64(
+        {
+            "sub": "qa-admin-uid",
+            "aud": "authenticated",
+            "iss": issuer,
+            "exp": int(time.time()) + 300,
+            "app_metadata": {"role": "admin"},
+        }
+    )
+    sig = base64.urlsafe_b64encode(
+        hmac.new(secret.encode("utf-8"), f"{header}.{payload}".encode("ascii"), hashlib.sha256).digest()
+    ).decode("ascii").rstrip("=")
+    return f"{header}.{payload}.{sig}"
+
+
+def test_default_router_has_schedules_and_empty_body_run_generates(monkeypatch):
     from engine.api import build_default_router
 
+    secret = "qa-e2e-jwt-secret"
+    issuer = "https://example.supabase.co/auth/v1"
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", secret)
+    monkeypatch.setenv("SUPABASE_JWT_ISSUER", issuer)
+
     router = build_default_router()
-    status, _, report = router.dispatch(
+
+    # Forged header alone must be rejected cleanly (fail-closed)
+    unauth_status, _, _ = router.dispatch(
         "POST",
         "/api/admin/generation/run",
         headers={"X-Admin-Role": "admin"},
+        body={},
+    )
+    assert unauth_status == 401
+
+    admin_jwt = _sign_test_admin_jwt(secret, issuer)
+    status, _, report = router.dispatch(
+        "POST",
+        "/api/admin/generation/run",
+        headers={"Authorization": f"Bearer {admin_jwt}"},
         body={},
     )
     assert status == 200

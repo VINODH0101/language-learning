@@ -122,6 +122,16 @@ class SupabaseRestClient:
         url = f"{self.supabase_url}/rest/v1/{table}?{urlencode(params)}"
         return self._rest_fn(url=url, method="PATCH", headers=self._headers(), payload=data, timeout=self.timeout)
 
+    def rpc(self, function_name: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        url = f"{self.supabase_url}/rest/v1/rpc/{function_name}"
+        return self._rest_fn(
+            url=url,
+            method="POST",
+            headers=self._headers(),
+            payload=params or {},
+            timeout=self.timeout,
+        )
+
 
 def _is_uuid(value: str) -> bool:
     try:
@@ -137,6 +147,7 @@ class SupabaseJobStore(JobStore):
     def __init__(self, client: SupabaseRestClient) -> None:
         self.client = client
         self._job_uuids: Dict[str, str] = {}
+        self._persisted_report_keys: set[str] = set()
 
     def has_idempotency_key(self, key: str) -> bool:
         if key in self._job_uuids:
@@ -187,18 +198,37 @@ class SupabaseJobStore(JobStore):
                 on_conflict="job_id,attempt_number",
             )
 
-        if job.status == JobStatus.COMPLETED and isinstance(job.draft, dict):
-            validation = job.draft.get("validation")
+        if job.status in (JobStatus.COMPLETED, JobStatus.FAILED):
+            validation = (
+                job.draft.get("validation")
+                if isinstance(job.draft, dict)
+                else None
+            ) or job.validation
             if isinstance(validation, dict):
-                self.client.insert(
-                    "content_validation_reports",
-                    {
-                        "job_id": job_uuid,
-                        "passed": bool(validation.get("passed", False)),
-                        "errors": validation.get("errors", []),
-                        "warnings": validation.get("warnings", []),
-                    },
-                )
+                report_key = f"{job_uuid}:{job.status.value}"
+                if report_key not in self._persisted_report_keys:
+                    self._persisted_report_keys.add(report_key)
+                    self.client.insert(
+                        "content_validation_reports",
+                        {
+                            "job_id": job_uuid,
+                            "passed": bool(validation.get("passed", False)),
+                            "score": validation.get("score"),
+                            "validator_version": validation.get("validator_version", "2.0.0"),
+                            "content_type": validation.get("content_type") or job.content_type,
+                            "target_language": validation.get("target_language") or job.target_language,
+                            "explanation_language": (
+                                validation.get("explanation_language") or job.explanation_language
+                            ),
+                            "cefr_level": validation.get("cefr_level") or job.cefr_level,
+                            "errors": validation.get("errors", []),
+                            "warnings": validation.get("warnings", []),
+                            "info": validation.get("info", []),
+                            "issues": validation.get("issues", []),
+                            "checks": validation.get("checks", {}),
+                            "ai_evaluation": validation.get("ai_evaluation"),
+                        },
+                    )
 
     def get_job(self, job_id: str) -> Optional[GenerationJob]:
         filter_col = "id" if _is_uuid(job_id) else "idempotency_key"
@@ -277,18 +307,25 @@ class SupabaseJobStore(JobStore):
             },
         )
 
-    def record_provider_usage(self, usage: ProviderUsage) -> None:
-        self.client.insert(
-            "ai_provider_usage",
-            {
-                "provider_id": usage.provider_id,
-                "model_id": usage.model_id,
-                "prompt_version": usage.prompt_version,
-                "request_id": usage.request_id,
-                "prompt_tokens": usage.prompt_tokens,
-                "completion_tokens": usage.completion_tokens,
-                "duration_ms": usage.duration_ms,
-                "status": usage.status,
-                "failure_category": usage.failure_category.value if usage.failure_category else None,
-            },
-        )
+    def record_provider_usage(
+        self,
+        usage: ProviderUsage,
+        *,
+        usage_event_key: Optional[str] = None,
+    ) -> None:
+        utc_date = datetime.now(timezone.utc).date().isoformat()
+        payload: Dict[str, Any] = {
+            "usage_date": utc_date,
+            "provider_id": usage.provider_id,
+            "model_id": usage.model_id,
+            "prompt_version": usage.prompt_version,
+            "request_id": usage.request_id,
+            "prompt_tokens": usage.prompt_tokens,
+            "completion_tokens": usage.completion_tokens,
+            "duration_ms": usage.duration_ms,
+            "status": usage.status,
+            "failure_category": usage.failure_category.value if usage.failure_category else None,
+        }
+        if usage_event_key:
+            payload["usage_event_key"] = usage_event_key
+        self.client.insert("ai_provider_usage", payload)

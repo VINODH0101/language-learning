@@ -56,6 +56,7 @@ import { AdminUserManagement } from './AdminUserManagement';
 import { AdminDailyContentStudio } from './AdminDailyContentStudio';
 import { AdminAuditLogs } from './AdminAuditLogs';
 import { AdminContentStudio } from './content-studio/AdminContentStudio';
+import { ValidationFeedbackPanel } from './ValidationFeedbackPanel';
 import { useI18n } from '../../i18n/i18nContext';
 import { toast } from 'sonner';
 import type { AdminWorkbenchTab } from './adminNavigation';
@@ -133,14 +134,43 @@ export const AdminWorkbench: React.FC<AdminWorkbenchProps> = ({
 
   // Handlers for Content Review Actions
   const handleApproveContent = async (id: string) => {
-    setReviewItems(prev =>
-      prev.map(item => (item.id === id ? { ...item, status: 'approved' } : item))
-    );
+    const target = reviewItems.find(item => item.id === id);
+    if (target && (target.validationPassed === false || target.validationReport?.passed === false)) {
+      toast.error(
+        t(
+          'admin:review_blocked_validation',
+          'Cannot approve content with failing validation checks. Edit and re-validate first.'
+        )
+      );
+      return;
+    }
     try {
       await adminService.approveContentItem(id);
+      setReviewItems(prev =>
+        prev.map(item => (item.id === id ? { ...item, status: 'approved' } : item))
+      );
       toast.success(t('admin:toast_content_approved', 'Pedagogical content approved successfully!'));
-    } catch {
-      toast.error(t('admin:toast_action_failed', 'Action failed.'));
+    } catch (err: any) {
+      toast.error(err?.message || t('admin:toast_action_failed', 'Action failed.'));
+    }
+  };
+
+  const handleRevalidateContent = async (
+    id: string,
+    updates?: { content?: Record<string, unknown>; title?: string }
+  ) => {
+    try {
+      const updated = await adminService.revalidateReviewItem(id, updates);
+      if (updated) {
+        setReviewItems(prev => prev.map(item => (item.id === id ? updated : item)));
+        if (updated.validationPassed === false) {
+          toast.error('Re-validation completed with blocking error(s).');
+        } else {
+          toast.success('Re-validation passed.');
+        }
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Re-validation failed.');
     }
   };
 
@@ -358,15 +388,28 @@ export const AdminWorkbench: React.FC<AdminWorkbenchProps> = ({
                       {t('admin:review_reason', 'Reason:')} {item.reasonFlagged}
                     </div>
                   )}
+                  <ValidationFeedbackPanel
+                    item={item}
+                    tone="light"
+                    onRevalidate={handleRevalidateContent}
+                  />
                 </div>
 
                 {item.status === 'pending' && (
                   <div className="flex items-center gap-2">
                     <Button
                       onClick={() => handleApproveContent(item.id)}
+                      disabled={
+                        item.validationPassed === false || item.validationReport?.passed === false
+                      }
+                      title={
+                        item.validationPassed === false || item.validationReport?.passed === false
+                          ? 'Fix failing validation checks and re-validate before approving'
+                          : undefined
+                      }
                       variant="primary"
                       size="sm"
-                      className="gap-1 cursor-pointer bg-emerald-700 hover:bg-emerald-800"
+                      className="gap-1 cursor-pointer bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>{t('admin:action_approve', 'Approve')}</span>

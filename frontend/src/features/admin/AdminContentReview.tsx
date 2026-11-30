@@ -21,6 +21,7 @@ import { ProviderHealthRecord } from '../../services/monitoring/providerHealth';
 import { computeLiveCefrAudit, getLiveSourceInventory } from './adminMetricsHelper';
 import { Button } from '../../components/common/Button';
 import { Badge } from '../../components/common/Badge';
+import { ValidationFeedbackPanel } from './ValidationFeedbackPanel';
 import { SUPPORTED_LEARNING_LANGUAGES, getLanguageName } from '../../lib/languages/languageMatrix';
 import { useI18n } from '../../i18n/i18nContext';
 import { toast } from 'sonner';
@@ -74,12 +75,41 @@ export const AdminContentReview: React.FC = () => {
   }, []);
 
   const handleApprove = async (id: string) => {
+    const target = items.find(item => item.id === id);
+    if (target && (target.validationPassed === false || target.validationReport?.passed === false)) {
+      toast.error(
+        t(
+          'admin:review_blocked_validation',
+          'Cannot approve content with failing validation checks. Edit and re-validate first.'
+        )
+      );
+      return;
+    }
     try {
       await adminService.approveContentItem(id);
       toast.success(t('admin:toast_content_approved', 'Pedagogical content approved successfully!'));
       await loadQueue();
-    } catch {
-      toast.error(t('admin:review_approve_error', 'Failed to approve item.'));
+    } catch (err: any) {
+      toast.error(err?.message || t('admin:review_approve_error', 'Failed to approve item.'));
+    }
+  };
+
+  const handleRevalidate = async (
+    id: string,
+    updates?: { content?: Record<string, unknown>; title?: string }
+  ) => {
+    try {
+      const updated = await adminService.revalidateReviewItem(id, updates);
+      if (updated) {
+        setItems(prev => prev.map(item => (item.id === id ? updated : item)));
+        if (updated.validationPassed === false) {
+          toast.error('Re-validation completed with blocking error(s).');
+        } else {
+          toast.success('Re-validation passed.');
+        }
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Re-validation failed.');
     }
   };
 
@@ -490,6 +520,12 @@ export const AdminContentReview: React.FC = () => {
                         })}
                       </div>
                     )}
+
+                    <ValidationFeedbackPanel
+                      item={item}
+                      tone="dark"
+                      onRevalidate={handleRevalidate}
+                    />
                   </div>
 
                   {item.status === 'pending' && (
@@ -529,8 +565,18 @@ export const AdminContentReview: React.FC = () => {
                           variant="primary"
                           size="sm"
                           icon={<CheckCircle2 className="w-3.5 h-3.5" />}
+                          disabled={
+                            item.validationPassed === false ||
+                            item.validationReport?.passed === false
+                          }
+                          title={
+                            item.validationPassed === false ||
+                            item.validationReport?.passed === false
+                              ? 'Fix failing validation checks and re-validate before approving'
+                              : undefined
+                          }
                           onClick={() => handleApprove(item.id)}
-                          className="bg-emerald-600 hover:bg-emerald-500 cursor-pointer"
+                          className="bg-emerald-600 hover:bg-emerald-500 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           {t('admin:action_approve', 'Approve')}
                         </Button>

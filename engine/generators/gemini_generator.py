@@ -15,13 +15,14 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
+from engine.ai.config import DEFAULT_PROVIDER_MODELS, resolve_provider_model
 from engine.generators.template_engine import DeterministicLessonGenerator
 from engine.models.enums import CEFRLevel, Language
 
 logger = logging.getLogger(__name__)
 
 # Default documented Gemini model supporting generateContent
-DEFAULT_GEMINI_MODEL = "gemini-1.5-flash"
+DEFAULT_GEMINI_MODEL = DEFAULT_PROVIDER_MODELS["gemini"]
 
 
 class GeminiLessonGenerator:
@@ -36,9 +37,7 @@ class GeminiLessonGenerator:
         max_retries: int = 1,
     ):
         self.api_key = api_key or os.getenv("GEMINI_API_KEY")
-        raw_model = model or os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
-        # Normalize model identifier: e.g. "models/gemini-1.5-flash" -> "gemini-1.5-flash"
-        self.model = raw_model[len("models/"):] if raw_model.startswith("models/") else raw_model
+        self.model = resolve_provider_model("gemini", explicit_model=model)
         self.fallback_generator = fallback_generator
         self.timeout = timeout_seconds
         self.max_retries = max(0, max_retries)

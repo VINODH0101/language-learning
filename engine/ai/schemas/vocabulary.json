@@ -9,7 +9,7 @@
     "part_of_speech": { "type": "string" },
     "definition": { "type": "string" },
     "translations": { "type": "object" },
-    "cefr_level": { "type": "string" },
+    "cefr_level": { "$ref": "common.json#/$defs/cefr" },
     "frequency": { "type": "object" },
     "example_sentences": { "type": "array", "items": { "type": "string" } },
     "collocations": { "type": "array", "items": { "type": "string" } },

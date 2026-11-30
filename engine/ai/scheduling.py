@@ -79,6 +79,7 @@ class GenerationJob(BaseModel):
     status: JobStatus = JobStatus.PENDING
     attempts: List[JobAttempt] = Field(default_factory=list)
     draft: Optional[Dict[str, Any]] = None
+    validation: Optional[Dict[str, Any]] = None
     created_at: str = Field(default_factory=lambda: date.today().isoformat())
     updated_at: str = Field(default_factory=lambda: date.today().isoformat())
 
@@ -269,8 +270,12 @@ class GenerationScheduler:
         last: Optional[GenerationOutcome] = None
         for attempt_number in range(1, self.max_attempts + 1):
             outcome = self.engine.generate(self._make_task(job))
-            if outcome.usage is not None and self.on_usage is not None:
-                self.on_usage(outcome.usage)
+            if self.on_usage is not None:
+                usages = outcome.provider_usages or (
+                    [outcome.usage] if outcome.usage is not None else []
+                )
+                for usage_record in usages:
+                    self.on_usage(usage_record)
             job.attempts.append(
                 JobAttempt(
                     attempt_number=attempt_number,
@@ -285,6 +290,7 @@ class GenerationScheduler:
             if outcome.success and outcome.draft is not None:
                 job.status = JobStatus.COMPLETED
                 job.draft = outcome.draft.model_dump()
+                job.validation = outcome.draft.validation.model_dump()
                 self.store.save_job(job)
                 if self.on_review is not None:
                     self.on_review(outcome.draft)
@@ -295,6 +301,8 @@ class GenerationScheduler:
                 self.sleep_fn(min(2 ** attempt_number, 30))
 
         job.status = JobStatus.FAILED
+        if last is not None and last.validation is not None:
+            job.validation = last.validation.model_dump()
         self.store.save_job(job)
         return last or GenerationOutcome(success=False, failure=FailureCategory.UNKNOWN)
 

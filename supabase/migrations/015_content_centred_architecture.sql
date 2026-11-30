@@ -92,12 +92,22 @@ CREATE INDEX IF NOT EXISTS idx_content_versions_item ON public.content_versions(
 CREATE INDEX IF NOT EXISTS idx_content_versions_published ON public.content_versions(is_published, cefr_level);
 CREATE INDEX IF NOT EXISTS idx_content_versions_payload_gin ON public.content_versions USING gin(structured_payload);
 
--- Circular foreign key from content_items to content_versions
-ALTER TABLE public.content_items
-    ADD CONSTRAINT fk_content_items_current_version
-    FOREIGN KEY (current_version_id)
-    REFERENCES public.content_versions(id)
-    ON DELETE SET NULL;
+-- Circular foreign key from content_items to content_versions (idempotent)
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'fk_content_items_current_version'
+          AND conrelid = 'public.content_items'::regclass
+    ) THEN
+        ALTER TABLE public.content_items
+            ADD CONSTRAINT fk_content_items_current_version
+            FOREIGN KEY (current_version_id)
+            REFERENCES public.content_versions(id)
+            ON DELETE SET NULL;
+    END IF;
+END $$;
 
 -- 4. Learning Activities (Bound to Immutable Content Versions)
 CREATE TABLE IF NOT EXISTS public.learning_activities (
@@ -512,18 +522,13 @@ CREATE POLICY "Admin access on migration_exception_logs"
 -- 13. Idempotent Triggers for updated_at & Immutability
 -- ==============================================================================
 
-DO $$
+CREATE OR REPLACE FUNCTION public.update_updated_at_column()
+RETURNS TRIGGER AS $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'update_updated_at_column') THEN
-        CREATE FUNCTION public.update_updated_at_column()
-        RETURNS TRIGGER AS $trg$
-        BEGIN
-            NEW.updated_at = timezone('utc'::text, now());
-            RETURN NEW;
-        END;
-        $trg$ LANGUAGE plpgsql;
-    END IF;
-END $$;
+    NEW.updated_at = timezone('utc'::text, now());
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_content_sources_updated_at ON public.content_sources;
 CREATE TRIGGER trg_content_sources_updated_at
@@ -556,27 +561,22 @@ CREATE TRIGGER trg_content_jobs_updated_at
     FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
 
 -- 13.2 Idempotent Database Trigger for Content Version Immutability
-DO $$
+CREATE OR REPLACE FUNCTION public.prevent_published_version_mutation()
+RETURNS TRIGGER AS $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'prevent_published_version_mutation') THEN
-        CREATE FUNCTION public.prevent_published_version_mutation()
-        RETURNS TRIGGER AS $immut$
-        BEGIN
-            -- If already published, reject any alterations to pedagogical payload or core metrics
-            IF OLD.is_published = true THEN
-                IF NEW.structured_payload IS DISTINCT FROM OLD.structured_payload OR
-                   NEW.cefr_level IS DISTINCT FROM OLD.cefr_level OR
-                   NEW.word_count IS DISTINCT FROM OLD.word_count OR
-                   NEW.sentence_count IS DISTINCT FROM OLD.sentence_count THEN
-                    RAISE EXCEPTION 'Published content versions are immutable. Create a new version edition instead (version_number + 1).'
-                        USING ERRCODE = '23514';
-                END IF;
-            END IF;
-            RETURN NEW;
-        END;
-        $immut$ LANGUAGE plpgsql;
+    -- If already published, reject any alterations to pedagogical payload or core metrics
+    IF OLD.is_published = true THEN
+        IF NEW.structured_payload IS DISTINCT FROM OLD.structured_payload OR
+           NEW.cefr_level IS DISTINCT FROM OLD.cefr_level OR
+           NEW.word_count IS DISTINCT FROM OLD.word_count OR
+           NEW.sentence_count IS DISTINCT FROM OLD.sentence_count THEN
+            RAISE EXCEPTION 'Published content versions are immutable. Create a new version edition instead (version_number + 1).'
+                USING ERRCODE = '23514';
+        END IF;
     END IF;
-END $$;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_prevent_published_version_mutation ON public.content_versions;
 CREATE TRIGGER trg_prevent_published_version_mutation

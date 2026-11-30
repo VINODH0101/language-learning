@@ -31,6 +31,8 @@ class FailureCategory(str, Enum):
     INVALID_RESPONSE = "invalid_response"
     SCHEMA_VIOLATION = "schema_violation"
     CONTEXT_LENGTH = "context_length"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    USAGE_UNAVAILABLE = "usage_unavailable"
     UNKNOWN = "unknown"
 
 
@@ -97,6 +99,7 @@ class GenerationResult(BaseModel):
     raw: Optional[str] = None
     usage: Optional[ProviderUsage] = None
     failure: Optional[FailureCategory] = None
+    error: Optional[str] = None
 
 
 class AIProvider(ABC):

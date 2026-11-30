@@ -15,7 +15,7 @@ import argparse
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 from ..ai import (
@@ -31,12 +31,15 @@ from ..ai import (
     TatoebaDiscoveryAdapter,
     WikipediaDiscoveryAdapter,
     WiktionaryDiscoveryAdapter,
+    UsageStoreError,
+    build_default_provider_router,
 )
 from ..ai.dedupe import DuplicateDetector
 from ..ai.fallback import DeterministicContentFallback
 from ..ai.scheduling import SchedulerRunReport, default_schedules
 from ..ai.validation import ContentValidator
 from .admin_service import AdminContentService
+from .auth import AuthError, SupabaseAdminAuthorizer, parse_allowed_origins
 from .content_service import ContentAccessService, InMemoryContentRepository
 from .discovery_service import DiscoveryAccessService
 from .models import ContentFilters, ContentListItem, ContentPage, DiscoveryFilters
@@ -123,30 +126,44 @@ class HttpApiRouter:
         admin_service: AdminContentService,
         scheduler: Optional[GenerationScheduler] = None,
         admin_token: Optional[str] = None,
-        cors_origin: str = "*",
+        cors_origin: Optional[str] = None,
+        allowed_origins: Optional[Sequence[str]] = None,
+        authorizer: Optional[SupabaseAdminAuthorizer] = None,
     ) -> None:
         self.content_service = content_service
         self.discovery_service = discovery_service
         self.admin_service = admin_service
         self.scheduler = scheduler
-        self.admin_token = admin_token if admin_token is not None else os.getenv("ADMIN_API_TOKEN")
-        self.cors_origin = cors_origin
+        if allowed_origins is not None:
+            self.allowed_origins: Tuple[str, ...] = parse_allowed_origins(
+                ",".join(allowed_origins)
+            )
+        elif cors_origin is not None:
+            self.allowed_origins = parse_allowed_origins(cors_origin)
+        else:
+            self.allowed_origins = ()
+        self.authorizer = (
+            authorizer
+            if authorizer is not None
+            else SupabaseAdminAuthorizer.from_env(admin_token=admin_token)
+        )
 
-    def _base_headers(self) -> Dict[str, str]:
-        return {
+    def _base_headers(
+        self, request_headers: Optional[Mapping[str, str]] = None
+    ) -> Dict[str, str]:
+        headers: Dict[str, str] = {
             "Content-Type": "application/json; charset=utf-8",
-            "Access-Control-Allow-Origin": self.cors_origin,
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Role",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
         }
-
-    def _is_admin_authorized(self, headers: Dict[str, str]) -> bool:
-        lowered = {k.lower(): v for k, v in headers.items()}
-        auth = lowered.get("authorization", "")
-        if self.admin_token:
-            return auth == f"Bearer {self.admin_token}"
-        # Local development fallback when ADMIN_API_TOKEN is unset.
-        return lowered.get("x-admin-role", "").lower() == "admin"
+        if self.allowed_origins:
+            headers["Vary"] = "Origin"
+        if request_headers and self.allowed_origins:
+            lowered = {str(k).lower(): str(v) for k, v in request_headers.items()}
+            origin = (lowered.get("origin") or "").strip().rstrip("/")
+            if origin and origin in self.allowed_origins:
+                headers["Access-Control-Allow-Origin"] = origin
+        return headers
 
     def dispatch(
         self,
@@ -156,13 +173,13 @@ class HttpApiRouter:
         headers: Optional[Dict[str, str]] = None,
         body: Optional[Dict[str, Any]] = None,
     ) -> Tuple[int, Dict[str, str], Any]:
-        resp_headers = self._base_headers()
+        query = query or {}
+        headers = headers or {}
+        resp_headers = self._base_headers(headers)
         method = method.upper()
         if method == "OPTIONS":
             return 204, resp_headers, None
 
-        query = query or {}
-        headers = headers or {}
         path = raw_path.rstrip("/") or "/"
         if path.startswith("/api/"):
             path = path[4:]
@@ -180,11 +197,23 @@ class HttpApiRouter:
                 return self._handle_discovery(method, path, query, resp_headers)
 
             if path == "/admin" or path.startswith("/admin/"):
-                if not self._is_admin_authorized(headers):
-                    return 401, resp_headers, {"error": "Admin authorization required"}
+                try:
+                    self.authorizer.authorize(headers)
+                except AuthError as exc:
+                    return (
+                        exc.status_code,
+                        resp_headers,
+                        {"error": exc.message, "code": exc.code},
+                    )
                 return self._handle_admin(method, path, body or {}, resp_headers)
 
             return 404, resp_headers, {"error": f"Not found: {path}"}
+        except UsageStoreError as exc:
+            return (
+                503,
+                resp_headers,
+                {"error": str(exc), "code": "usage_persistence_error"},
+            )
         except ValueError as exc:
             return 400, resp_headers, {"error": str(exc)}
 
@@ -296,6 +325,12 @@ class HttpApiRouter:
             }
 
         parts = [unquote(p) for p in path.split("/") if p]
+        if method == "GET" and len(parts) == 3 and parts[1] == "reviews":
+            item = self.admin_service.get_review(parts[2])
+            if item is None:
+                return 404, headers, {"error": "Review item not found"}
+            return 200, headers, item.model_dump()
+
         if method == "POST" and len(parts) == 4 and parts[1] == "reviews":
             review_id, action = parts[2], parts[3]
             if action == "approve":
@@ -307,6 +342,29 @@ class HttpApiRouter:
                 if not self.admin_service.reject(review_id):
                     return 404, headers, {"error": "Review item not found"}
                 return 200, headers, {"rejected": True, "id": review_id}
+            if action == "revalidate":
+                updated_content = body.get("content")
+                if updated_content is not None and not isinstance(updated_content, dict):
+                    raise ValueError("content must be a JSON object")
+                item = self.admin_service.revalidate_review(
+                    review_id,
+                    updated_content=updated_content,
+                    title=body.get("title") if isinstance(body.get("title"), str) else None,
+                    summary=body.get("summary") if isinstance(body.get("summary"), str) else None,
+                )
+                if item is None:
+                    return 404, headers, {"error": "Review item not found"}
+                return 200, headers, item.model_dump()
+
+        if method == "POST" and path == "/admin/validation/check":
+            content_type = body.get("content_type") or body.get("contentType")
+            content = body.get("content")
+            if not isinstance(content_type, str) or not content_type.strip():
+                raise ValueError("content_type is required")
+            context = body.get("context") if isinstance(body.get("context"), dict) else None
+            validator = getattr(self.admin_service, "validator", None) or ContentValidator()
+            report = validator.validate(content_type.strip(), content, context=context)
+            return 200, headers, report.model_dump()
 
         if method == "POST" and path == "/admin/generation/run":
             if self.scheduler is None:
@@ -330,7 +388,11 @@ class HttpApiRouter:
         return 404, headers, {"error": f"Not found: {path}"}
 
 
-def build_default_router() -> HttpApiRouter:
+def build_default_router(
+    provider_router: Optional[DefaultProviderRouter] = None,
+    authorizer: Optional[SupabaseAdminAuthorizer] = None,
+    allowed_origins: Optional[Sequence[str]] = None,
+) -> HttpApiRouter:
     """Construct a production/local router wired to Supabase when configured."""
     client = SupabaseRestClient.from_env()
     if client is not None:
@@ -340,7 +402,11 @@ def build_default_router() -> HttpApiRouter:
         repo = InMemoryContentRepository()
         job_store = InMemoryJobStore()
 
-    ai_router = DefaultProviderRouter()
+    ai_router = (
+        provider_router
+        if provider_router is not None
+        else build_default_provider_router(supabase_client=client)
+    )
     engine = ContentGenerationEngine(
         router=ai_router,
         dedupe=DuplicateDetector(),
@@ -369,7 +435,10 @@ def build_default_router() -> HttpApiRouter:
             WikipediaDiscoveryAdapter(),
         ],
     )
-    on_usage = job_store.record_provider_usage if isinstance(job_store, SupabaseJobStore) else None
+    use_on_usage = isinstance(job_store, SupabaseJobStore) and not getattr(
+        ai_router, "has_persistent_usage_store", False
+    )
+    on_usage = job_store.record_provider_usage if use_on_usage else None
     scheduler = GenerationScheduler(
         engine,
         job_store,
@@ -377,12 +446,27 @@ def build_default_router() -> HttpApiRouter:
         on_usage=on_usage,
     )
 
+    resolved_origins = (
+        allowed_origins
+        if allowed_origins is not None
+        else parse_allowed_origins(
+            os.getenv("CONTENT_API_ALLOWED_ORIGINS")
+            or os.getenv("CONTENT_API_CORS_ORIGIN")
+        )
+    )
+    resolved_authorizer = (
+        authorizer
+        if authorizer is not None
+        else SupabaseAdminAuthorizer.from_env(supabase_client=client)
+    )
+
     return HttpApiRouter(
         content_service=ContentAccessService(repo),
         discovery_service=DiscoveryAccessService(discovery_mgr),
         admin_service=admin_service,
         scheduler=scheduler,
-        cors_origin=os.getenv("CONTENT_API_CORS_ORIGIN", "*"),
+        allowed_origins=resolved_origins,
+        authorizer=resolved_authorizer,
     )
 
 
